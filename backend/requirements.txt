@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+google-genai
+opencv-python-headless
+numpy
+faiss-cpu
+sentence-transformers
+pydantic
+python-multipart
+pytest
+python-dotenv
+httpx

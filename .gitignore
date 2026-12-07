@@ -1,0 +1,31 @@
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env.local
+
+# Python / Backend
+backend/venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+backend/.pytest_cache/
+backend/data/missions.db
+backend/data/*.db
+
+# Node / Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/tsconfig.tsbuildinfo
+npm-debug.log*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

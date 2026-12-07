@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+google-genai
+opencv-python-headless
+numpy
+faiss-cpu
+pydantic
+python-multipart
+python-dotenv
+httpx
