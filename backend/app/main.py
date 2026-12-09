@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from google.genai import errors as genai_errors
 from pydantic import Field
 
 from app.index_store import DEFAULT_DB_PATH, EmbedderFn, HybridFrameIndex
@@ -336,13 +337,20 @@ def create_app(
     ) -> dict[str, Any]:
         store = _get_store(request)
         suffix = Path(file.filename or "patrol.mp4").suffix or ".mp4"
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+        total_bytes = 0
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp.write(content)
             tmp_path = Path(tmp.name)
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                tmp.write(chunk)
+
+        if total_bytes == 0:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
 
         try:
             duration_sec = _probe_video_duration_sec(tmp_path)
@@ -355,6 +363,8 @@ def create_app(
                 bypass_gatekeeper=bypass_gatekeeper,
                 mock_mode=_is_mock(request),
                 index_store=store,
+                max_keyframes=None if bypass_gatekeeper else 16,
+                vision_max_retries=4,
             )
             return {
                 "mission_id": result["mission_id"],
@@ -364,6 +374,14 @@ def create_app(
                 "frame_count": len(result["frames"]),
                 "alert_count": len(result["alerts"]),
             }
+        except genai_errors.APIError as exc:
+            status_code = getattr(exc, "code", None)
+            if status_code in {429, 500, 502, 503, 504}:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Gemini Vision is temporarily overloaded (high demand). Please retry in a few seconds.",
+                ) from exc
+            raise
         finally:
             tmp_path.unlink(missing_ok=True)
 

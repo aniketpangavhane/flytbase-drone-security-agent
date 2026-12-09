@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import random
 import time
 from typing import Any, Final, Sequence
 
@@ -188,7 +189,7 @@ class VisionAgent:
                     raise
                 delay_sec = self.base_delay_sec * (2**attempt)
                 if delay_sec > 0.0:
-                    time.sleep(delay_sec)
+                    time.sleep(delay_sec + random.uniform(0.0, 0.5))
 
         assert last_exc is not None
         raise last_exc

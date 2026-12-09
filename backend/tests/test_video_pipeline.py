@@ -5,11 +5,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from google.genai import errors
+import numpy as np
 import pytest
 from pydantic import ValidationError
 
 from app.schemas import FrameAnalysis
-from app.video_pipeline import extract_keyframes
+from app.video_pipeline import _resize_if_oversized, extract_keyframes
 from app.vision_agent import VisionAgent, VisionExtraction
 from data.create_demo_video import DEFAULT_VIDEO_PATH, create_demo_video
 from data.sample_telemetry import generate_sample_telemetry
@@ -58,6 +59,19 @@ def test_bypass_gatekeeper_keeps_all_60_frames(demo_video_path) -> None:
     assert result.metrics.frames_skipped == 0
     assert result.metrics.reduction_pct == 0.0
     assert len(result.keyframes) == 60
+
+    # Verify max_keyframes cap and 4K frame downscaling
+    gated = extract_keyframes(demo_video_path, telemetry)
+    capped = extract_keyframes(demo_video_path, telemetry, max_keyframes=6)
+    assert len(capped.keyframes) == 6
+    assert capped.keyframes[0].timestamp_sec == gated.keyframes[0].timestamp_sec
+    assert capped.keyframes[-1].timestamp_sec == gated.keyframes[-1].timestamp_sec
+    assert capped.metrics.total_frames_sampled == 60
+    assert capped.metrics.keyframes_sent == 6
+
+    uhd_frame = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    resized = _resize_if_oversized(uhd_frame, max_width=960)
+    assert resized.shape == (540, 960, 3)
 
 
 def test_vision_agent_mock_mode_returns_strict_frame_analyses(demo_video_path) -> None:

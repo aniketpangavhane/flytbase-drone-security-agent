@@ -38,6 +38,36 @@ class VideoPipelineResult(StrictSchema):
     metrics: PipelineMetrics
 
 
+def _resize_if_oversized(frame_bgr: np.ndarray, max_width: int = 960) -> np.ndarray:
+    """Downscale frames wider than max_width while preserving aspect ratio."""
+    if max_width <= 0:
+        return frame_bgr
+    height, width = frame_bgr.shape[:2]
+    if width <= max_width:
+        return frame_bgr
+    scale = max_width / float(width)
+    new_height = max(1, int(round(height * scale)))
+    return cv2.resize(frame_bgr, (max_width, new_height), interpolation=cv2.INTER_AREA)
+
+
+def _downsample_keyframes(
+    keyframes: Sequence[Keyframe],
+    max_keyframes: int,
+) -> list[Keyframe]:
+    """Select up to max_keyframes evenly spaced frames, preserving first and last."""
+    if len(keyframes) <= max_keyframes:
+        return list(keyframes)
+    if max_keyframes == 1:
+        return [keyframes[0]]
+    indices = sorted(
+        {
+            int(round(i * (len(keyframes) - 1) / float(max_keyframes - 1)))
+            for i in range(max_keyframes)
+        }
+    )
+    return [keyframes[idx] for idx in indices]
+
+
 def _prepare_gray_frame(frame_bgr: np.ndarray) -> np.ndarray:
     """Convert BGR frame to blurred grayscale for noise-tolerant diffing."""
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
@@ -100,6 +130,8 @@ def extract_keyframes(
     bypass_gatekeeper: bool = False,
     pixel_diff_threshold: int = 25,
     jpeg_quality: int = 85,
+    max_frame_width: int = 960,
+    max_keyframes: int | None = None,
 ) -> VideoPipelineResult:
     """Sample a video at 1 FPS, align telemetry, and filter via motion gatekeeper."""
     path = Path(video_path)
@@ -109,6 +141,8 @@ def extract_keyframes(
         raise ValueError("motion_threshold must be between 0.0 and 1.0.")
     if heartbeat_interval_sec <= 0.0:
         raise ValueError("heartbeat_interval_sec must be positive.")
+    if max_keyframes is not None and max_keyframes < 1:
+        raise ValueError("max_keyframes must be at least 1.")
 
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
@@ -136,7 +170,8 @@ def extract_keyframes(
             if frame_idx == next_sample_frame_idx:
                 timestamp_sec = float(next_sample_sec)
                 telemetry = _match_telemetry(timestamp_sec, telemetry_packets)
-                curr_gray = _prepare_gray_frame(frame_bgr)
+                resized_bgr = _resize_if_oversized(frame_bgr, max_width=max_frame_width)
+                curr_gray = _prepare_gray_frame(resized_bgr)
 
                 if prev_sampled_gray is None:
                     motion_score = 0.0
@@ -159,7 +194,7 @@ def extract_keyframes(
                         Keyframe(
                             frame_id=f"frame_{next_sample_sec:04d}",
                             timestamp_sec=timestamp_sec,
-                            jpeg_bytes=_encode_jpeg(frame_bgr, quality=jpeg_quality),
+                            jpeg_bytes=_encode_jpeg(resized_bgr, quality=jpeg_quality),
                             motion_score=round(motion_score, 6),
                             telemetry=telemetry,
                         )
@@ -174,6 +209,9 @@ def extract_keyframes(
             frame_idx += 1
     finally:
         cap.release()
+
+    if max_keyframes is not None and not bypass_gatekeeper:
+        keyframes = _downsample_keyframes(keyframes, max_keyframes)
 
     keyframes_sent = len(keyframes)
     frames_skipped = total_frames_sampled - keyframes_sent

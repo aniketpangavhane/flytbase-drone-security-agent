@@ -52,6 +52,8 @@ def run_mission_pipeline(
     bypass_gatekeeper: bool = False,
     mock_mode: bool = False,
     index_store: HybridFrameIndex | None = None,
+    max_keyframes: int | None = None,
+    vision_max_retries: int = 3,
 ) -> dict[str, Any]:
     """Execute the full drone security pipeline and optionally persist to HybridFrameIndex."""
     resolved_id = mission_id or f"mission_{uuid.uuid4().hex[:8]}"
@@ -59,10 +61,11 @@ def run_mission_pipeline(
         video_path,
         telemetry_packets,
         bypass_gatekeeper=bypass_gatekeeper,
+        max_keyframes=max_keyframes,
     )
     frame_thumbnails = _encode_thumbnails(pipeline_result.keyframes)
 
-    vision_agent = VisionAgent(mock_mode=mock_mode)
+    vision_agent = VisionAgent(mock_mode=mock_mode, max_retries=vision_max_retries)
     analyses = vision_agent.analyze_keyframes(pipeline_result.keyframes)
 
     alerts, memory_snapshot = _run_memory_and_alerts(analyses)
