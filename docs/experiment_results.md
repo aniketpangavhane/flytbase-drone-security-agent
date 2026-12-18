@@ -6,8 +6,8 @@ Evaluated on the 60-second `demo_patrol.mp4` synthetic midnight patrol (`t=0..59
 | --- | --- | --- |
 | Frames Analyzed (VLM Calls) | 60 | 16 |
 | API Calls Saved | 0.0% | 73.33% |
-| Local Pipeline Latency | 484.2 ms | 367.7 ms |
-| Est. End-to-End VLM Latency (@320ms/call) | 19.68 s | 5.49 s |
+| Local Pipeline Latency | 422.8 ms | 381.4 ms |
+| Est. End-to-End VLM Latency (@320ms/call) | 19.62 s | 5.50 s |
 | Estimated VLM Cost Reduction | 0.0% | 73.33% |
 | Repeat-Vehicle Recall (`blue Ford F150`) | 0% (Missed — stateless) | 100% (WARNING fired once) |
 | Midnight Loitering Detection (`MAIN_GATE`) | 0% (Missed — no dwell state) | 100% (CRITICAL + spotlight/zoom) |
