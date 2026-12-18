@@ -4,19 +4,49 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
-from typing import Any, Sequence
+import sqlite3
+from typing import Any, Final, Sequence, TypedDict
 import uuid
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
 
 from app.alert_engine import DeterministicAlertEngine
 from app.index_store import HybridFrameIndex
 from app.memory_engine import EpisodicMemoryEngine, MemorySnapshot
+from app.observability import trace_span
 from app.qa_agent import QAAgent, sort_alerts_by_severity
 from app.schemas import DetectedObject, FrameAnalysis, SecurityAlert, TelemetryPacket
 from app.video_pipeline import Keyframe, extract_keyframes
 from app.vision_agent import VisionAgent
 from data.create_demo_video import DEFAULT_VIDEO_PATH, create_demo_video
 from data.sample_telemetry import generate_sample_telemetry
+
+
+class MissionState(TypedDict, total=False):
+    """Typed LangGraph state for the end-to-end drone mission pipeline."""
+
+    mission_id: str
+    mission_name: str
+    video_path: str
+    telemetry_packets: list[dict[str, Any]]
+    bypass_gatekeeper: bool
+    mock_mode: bool
+    max_keyframes: int | None
+    vision_max_retries: int
+    keyframes: list[dict[str, Any]]
+    frame_thumbnails: dict[str, str]
+    metrics: dict[str, Any]
+    analyses: list[dict[str, Any]]
+    memory_snapshot: dict[str, Any]
+    memory_snapshots_per_frame: list[dict[str, Any]]
+    alerts: list[dict[str, Any]]
+    logs: list[str]
+    summary: str
+    completed_nodes: list[str]
 
 
 def _encode_thumbnails(keyframes: Sequence[Keyframe]) -> dict[str, str]:
@@ -43,63 +73,378 @@ def _run_memory_and_alerts(
     return alerts, snapshot
 
 
+def _motion_gate_node(state: MissionState) -> dict[str, Any]:
+    """LangGraph node wrapping OpenCV 1-FPS sampling and motion gatekeeper."""
+    with trace_span(
+        "node.motion_gate",
+        as_type="span",
+        input={"mission_id": state.get("mission_id"), "bypass_gatekeeper": state.get("bypass_gatekeeper", False)},
+    ) as span:
+        telemetry = [TelemetryPacket.model_validate(pkt) for pkt in state["telemetry_packets"]]
+        pipeline_result = extract_keyframes(
+            state["video_path"],
+            telemetry,
+            bypass_gatekeeper=bool(state.get("bypass_gatekeeper", False)),
+            max_keyframes=state.get("max_keyframes"),
+        )
+        frame_thumbnails = _encode_thumbnails(pipeline_result.keyframes)
+        serialized_keyframes = [
+            {
+                "frame_id": kf.frame_id,
+                "timestamp_sec": kf.timestamp_sec,
+                "jpeg_b64": frame_thumbnails[kf.frame_id],
+                "motion_score": kf.motion_score,
+                "telemetry": kf.telemetry.model_dump(),
+            }
+            for kf in pipeline_result.keyframes
+        ]
+        completed = list(state.get("completed_nodes", []))
+        completed.append("motion_gate")
+        span.update(output={"keyframes_kept": len(serialized_keyframes)})
+        return {
+            "keyframes": serialized_keyframes,
+            "frame_thumbnails": frame_thumbnails,
+            "metrics": pipeline_result.metrics.model_dump(),
+            "completed_nodes": completed,
+        }
+
+
+def _vision_analysis_node(state: MissionState) -> dict[str, Any]:
+    """LangGraph node wrapping VisionAgent perception extraction."""
+    with trace_span(
+        "node.vision_analysis",
+        as_type="span",
+        input={"mission_id": state.get("mission_id"), "keyframe_count": len(state.get("keyframes", []))},
+    ) as span:
+        keyframes = [
+            Keyframe(
+                frame_id=kf["frame_id"],
+                timestamp_sec=kf["timestamp_sec"],
+                jpeg_bytes=base64.b64decode(kf["jpeg_b64"]),
+                motion_score=kf["motion_score"],
+                telemetry=TelemetryPacket.model_validate(kf["telemetry"]),
+            )
+            for kf in state.get("keyframes", [])
+        ]
+        vision_agent = VisionAgent(
+            mock_mode=bool(state.get("mock_mode", False)),
+            max_retries=int(state.get("vision_max_retries", 3)),
+        )
+        analyses = vision_agent.analyze_keyframes(keyframes)
+        completed = list(state.get("completed_nodes", []))
+        completed.append("vision_analysis")
+        span.update(output={"analyses_count": len(analyses)})
+        return {
+            "analyses": [frame.model_dump() for frame in analyses],
+            "completed_nodes": completed,
+        }
+
+
+def _memory_update_node(state: MissionState) -> dict[str, Any]:
+    """LangGraph node wrapping EpisodicMemoryEngine across analyzed frames."""
+    with trace_span(
+        "node.memory_update",
+        as_type="span",
+        input={"mission_id": state.get("mission_id"), "frame_count": len(state.get("analyses", []))},
+    ) as span:
+        analyses = _reconstruct_frame_analyses(state.get("analyses", []))
+        memory = EpisodicMemoryEngine()
+        snapshot = memory.snapshot()
+        per_frame_snapshots: list[dict[str, Any]] = []
+
+        for frame in analyses:
+            snapshot = memory.ingest(frame)
+            per_frame_snapshots.append(snapshot.model_dump())
+
+        completed = list(state.get("completed_nodes", []))
+        completed.append("memory_update")
+        span.update(output={"entities_tracked": len(snapshot.entities), "log_count": len(snapshot.security_logs)})
+        return {
+            "memory_snapshot": snapshot.model_dump(),
+            "memory_snapshots_per_frame": per_frame_snapshots,
+            "logs": list(snapshot.security_logs),
+            "completed_nodes": completed,
+        }
+
+
+def _alert_generation_node(state: MissionState) -> dict[str, Any]:
+    """LangGraph node wrapping DeterministicAlertEngine rule evaluation."""
+    with trace_span(
+        "node.alert_generation",
+        as_type="span",
+        input={"mission_id": state.get("mission_id")},
+    ) as span:
+        analyses = _reconstruct_frame_analyses(state.get("analyses", []))
+        per_frame_raw = state.get("memory_snapshots_per_frame", [])
+        alert_engine = DeterministicAlertEngine()
+        alerts: list[SecurityAlert] = []
+
+        for frame, snap_dict in zip(analyses, per_frame_raw):
+            snap = MemorySnapshot.model_validate(snap_dict)
+            alerts.extend(alert_engine.evaluate(frame, snap))
+
+        completed = list(state.get("completed_nodes", []))
+        completed.append("alert_generation")
+        span.update(output={"alert_count": len(alerts)})
+        return {
+            "alerts": [alert.model_dump() for alert in alerts],
+            "completed_nodes": completed,
+        }
+
+
+DEFAULT_CHECKPOINT_DB_PATH: Final[Path] = (
+    Path(__file__).resolve().parents[1] / "data" / "checkpoints.db"
+)
+
+
+def open_sqlite_checkpointer(
+    db_path: Path | str | None = None,
+) -> tuple[SqliteSaver, sqlite3.Connection]:
+    """Open a thread-safe SQLite connection and initialize a LangGraph SqliteSaver."""
+    resolved = str(db_path or os.getenv("CHECKPOINT_DB_PATH") or DEFAULT_CHECKPOINT_DB_PATH)
+    if resolved != ":memory:":
+        Path(resolved).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(resolved, check_same_thread=False)
+    saver = SqliteSaver(conn)
+    saver.setup()
+    return saver, conn
+
+
+def build_mission_graph(
+    *,
+    index_store: HybridFrameIndex | None = None,
+    checkpointer: Any | None = None,
+    interrupt_before: Sequence[str] | None = None,
+    interrupt_after: Sequence[str] | None = None,
+) -> Any:
+    """Compile the 5-node LangGraph StateGraph for the drone security pipeline."""
+
+    def _index_events_node(
+        state: MissionState,
+        config: RunnableConfig,
+    ) -> dict[str, Any]:
+        with trace_span(
+            "node.index_events",
+            as_type="span",
+            input={"mission_id": state.get("mission_id")},
+        ) as span:
+            analyses = _reconstruct_frame_analyses(state.get("analyses", []))
+            alerts = [SecurityAlert.model_validate(a) for a in state.get("alerts", [])]
+            memory_snapshot = MemorySnapshot.model_validate(state["memory_snapshot"])
+
+            qa_agent = QAAgent(mock_mode=bool(state.get("mock_mode", False)))
+            summary = qa_agent.generate_mission_summary(
+                analyses,
+                sort_alerts_by_severity(alerts),
+                memory_snapshot,
+            )
+
+            configurable = (config or {}).get("configurable", {})
+            resolved_store = configurable.get("index_store", index_store)
+            if resolved_store is not None:
+                resolved_store.index_mission(
+                    mission_id=state["mission_id"],
+                    name=state["mission_name"],
+                    frames=analyses,
+                    alerts=alerts,
+                    log_lines=memory_snapshot.security_logs,
+                    metrics=state["metrics"],
+                    summary=summary,
+                    frame_thumbnails=state.get("frame_thumbnails", {}),
+                )
+
+            completed = list(state.get("completed_nodes", []))
+            completed.append("index_events")
+            span.update(output={"indexed": resolved_store is not None, "summary": summary})
+            return {
+                "summary": summary,
+                "completed_nodes": completed,
+            }
+
+    builder = StateGraph(MissionState)
+    builder.add_node("motion_gate", _motion_gate_node)
+    builder.add_node("vision_analysis", _vision_analysis_node)
+    builder.add_node("memory_update", _memory_update_node)
+    builder.add_node("alert_generation", _alert_generation_node)
+    builder.add_node("index_events", _index_events_node)
+
+    builder.add_edge(START, "motion_gate")
+    builder.add_edge("motion_gate", "vision_analysis")
+    builder.add_edge("vision_analysis", "memory_update")
+    builder.add_edge("memory_update", "alert_generation")
+    builder.add_edge("alert_generation", "index_events")
+    builder.add_edge("index_events", END)
+
+    return builder.compile(
+        checkpointer=checkpointer,
+        interrupt_before=list(interrupt_before) if interrupt_before else None,
+        interrupt_after=list(interrupt_after) if interrupt_after else None,
+    )
+
+
+def _format_pipeline_output(
+    final_state: dict[str, Any],
+    *,
+    thread_id: str,
+    interrupted: bool = False,
+    resumed: bool = False,
+) -> dict[str, Any]:
+    """Rehydrate typed Pydantic outputs from final or checkpointed MissionState."""
+    analyses = _reconstruct_frame_analyses(final_state.get("analyses", []))
+    alerts = [SecurityAlert.model_validate(a) for a in final_state.get("alerts", [])]
+    raw_snapshot = final_state.get("memory_snapshot")
+    memory_snapshot = (
+        MemorySnapshot.model_validate(raw_snapshot)
+        if raw_snapshot is not None
+        else MemorySnapshot()
+    )
+    return {
+        "mission_id": final_state["mission_id"],
+        "thread_id": thread_id,
+        "name": final_state["mission_name"],
+        "summary": final_state.get("summary", ""),
+        "metrics": final_state.get("metrics", {}),
+        "frames": analyses,
+        "alerts": alerts,
+        "logs": final_state.get("logs", []),
+        "memory_snapshot": memory_snapshot,
+        "frame_thumbnails": final_state.get("frame_thumbnails", {}),
+        "completed_nodes": final_state.get("completed_nodes", []),
+        "interrupted": interrupted,
+        "resumed": resumed,
+    }
+
+
 def run_mission_pipeline(
     video_path: Path | str,
     telemetry_packets: Sequence[TelemetryPacket],
     mission_name: str,
     *,
     mission_id: str | None = None,
+    thread_id: str | None = None,
     bypass_gatekeeper: bool = False,
     mock_mode: bool = False,
     index_store: HybridFrameIndex | None = None,
+    checkpointer: Any | None = None,
+    checkpoint_db_path: Path | str | None = None,
+    interrupt_before: Sequence[str] | None = None,
     max_keyframes: int | None = None,
     vision_max_retries: int = 3,
 ) -> dict[str, Any]:
-    """Execute the full drone security pipeline and optionally persist to HybridFrameIndex."""
+    """Execute the full drone security pipeline via LangGraph with SQLite checkpointing."""
     resolved_id = mission_id or f"mission_{uuid.uuid4().hex[:8]}"
-    pipeline_result = extract_keyframes(
-        video_path,
-        telemetry_packets,
-        bypass_gatekeeper=bypass_gatekeeper,
-        max_keyframes=max_keyframes,
-    )
-    frame_thumbnails = _encode_thumbnails(pipeline_result.keyframes)
+    resolved_thread_id = thread_id or f"thread_{resolved_id}"
 
-    vision_agent = VisionAgent(mock_mode=mock_mode, max_retries=vision_max_retries)
-    analyses = vision_agent.analyze_keyframes(pipeline_result.keyframes)
+    owned_conn: sqlite3.Connection | None = None
+    active_checkpointer = checkpointer
+    if active_checkpointer is None:
+        active_checkpointer, owned_conn = open_sqlite_checkpointer(checkpoint_db_path)
 
-    alerts, memory_snapshot = _run_memory_and_alerts(analyses)
-    qa_agent = QAAgent(mock_mode=mock_mode)
-    summary = qa_agent.generate_mission_summary(
-        analyses,
-        sort_alerts_by_severity(alerts),
-        memory_snapshot,
-    )
-    metrics_dict = pipeline_result.metrics.model_dump()
-
-    if index_store is not None:
-        index_store.index_mission(
-            mission_id=resolved_id,
-            name=mission_name,
-            frames=analyses,
-            alerts=alerts,
-            log_lines=memory_snapshot.security_logs,
-            metrics=metrics_dict,
-            summary=summary,
-            frame_thumbnails=frame_thumbnails,
+    try:
+        graph = build_mission_graph(
+            index_store=index_store,
+            checkpointer=active_checkpointer,
+            interrupt_before=interrupt_before,
         )
+        initial_state: MissionState = {
+            "mission_id": resolved_id,
+            "mission_name": mission_name,
+            "video_path": str(video_path),
+            "telemetry_packets": [
+                pkt.model_dump() if isinstance(pkt, TelemetryPacket) else dict(pkt)
+                for pkt in telemetry_packets
+            ],
+            "bypass_gatekeeper": bypass_gatekeeper,
+            "mock_mode": mock_mode,
+            "max_keyframes": max_keyframes,
+            "vision_max_retries": vision_max_retries,
+        }
+        config: RunnableConfig = {
+            "configurable": {
+                "thread_id": resolved_thread_id,
+                "index_store": index_store,
+            }
+        }
+        with trace_span(
+            "mission_graph_run",
+            as_type="chain",
+            input={
+                "mission_id": resolved_id,
+                "mission_name": mission_name,
+                "thread_id": resolved_thread_id,
+            },
+            metadata={"thread_id": resolved_thread_id, "mock_mode": mock_mode},
+            flush_on_exit=True,
+        ) as span:
+            final_state = graph.invoke(initial_state, config=config)
+            snapshot_state = graph.get_state(config)
+            interrupted = bool(snapshot_state and snapshot_state.next)
+            span.update(
+                output={
+                    "completed_nodes": final_state.get("completed_nodes", []),
+                    "interrupted": interrupted,
+                    "alert_count": len(final_state.get("alerts", [])),
+                }
+            )
+        return _format_pipeline_output(
+            final_state,
+            thread_id=resolved_thread_id,
+            interrupted=interrupted,
+            resumed=False,
+        )
+    finally:
+        if owned_conn is not None:
+            owned_conn.close()
 
-    return {
-        "mission_id": resolved_id,
-        "name": mission_name,
-        "summary": summary,
-        "metrics": metrics_dict,
-        "frames": analyses,
-        "alerts": alerts,
-        "logs": memory_snapshot.security_logs,
-        "memory_snapshot": memory_snapshot,
-        "frame_thumbnails": frame_thumbnails,
+
+def resume_mission_pipeline(
+    thread_id: str,
+    *,
+    checkpointer: Any,
+    index_store: HybridFrameIndex | None = None,
+) -> dict[str, Any]:
+    """Resume an interrupted LangGraph mission run from its last SQLite checkpoint."""
+    graph = build_mission_graph(
+        index_store=index_store,
+        checkpointer=checkpointer,
+    )
+    config: RunnableConfig = {
+        "configurable": {
+            "thread_id": thread_id,
+            "index_store": index_store,
+        }
     }
+    state_snapshot = graph.get_state(config)
+    if state_snapshot is None or not state_snapshot.values:
+        raise KeyError(f"No checkpoint found for thread_id '{thread_id}'.")
+
+    with trace_span(
+        "mission_graph_resume",
+        as_type="chain",
+        input={"thread_id": thread_id},
+        metadata={"thread_id": thread_id},
+        flush_on_exit=True,
+    ) as span:
+        if state_snapshot.next:
+            final_state = graph.invoke(None, config=config)
+        else:
+            final_state = dict(state_snapshot.values)
+
+        updated_snapshot = graph.get_state(config)
+        interrupted = bool(updated_snapshot and updated_snapshot.next)
+        span.update(
+            output={
+                "completed_nodes": final_state.get("completed_nodes", []),
+                "interrupted": interrupted,
+                "alert_count": len(final_state.get("alerts", [])),
+            }
+        )
+    return _format_pipeline_output(
+        final_state,
+        thread_id=thread_id,
+        interrupted=interrupted,
+        resumed=True,
+    )
 
 
 def _reconstruct_frame_analyses(frame_dicts: Sequence[dict[str, Any]]) -> list[FrameAnalysis]:

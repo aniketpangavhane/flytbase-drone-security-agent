@@ -19,6 +19,8 @@ from pydantic import Field
 
 from app.index_store import DEFAULT_DB_PATH, EmbedderFn, HybridFrameIndex
 from app.orchestrator import (
+    open_sqlite_checkpointer,
+    resume_mission_pipeline,
     run_mission_pipeline,
     seed_demo_missions,
     simulate_custom_event,
@@ -143,22 +145,34 @@ TEST_SUITES_SUMMARY: list[dict[str, Any]] = [
 def create_app(
     *,
     db_path: Path | str | None = None,
+    checkpoint_db_path: Path | str | None = None,
     embedder: EmbedderFn | None = None,
     mock_mode: bool | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_db = db_path or os.getenv("MISSIONS_DB_PATH", str(DEFAULT_DB_PATH))
+    if checkpoint_db_path is not None:
+        resolved_checkpoint_db: Path | str = checkpoint_db_path
+    elif os.getenv("CHECKPOINT_DB_PATH"):
+        resolved_checkpoint_db = os.environ["CHECKPOINT_DB_PATH"]
+    elif str(resolved_db) == ":memory:":
+        resolved_checkpoint_db = ":memory:"
+    else:
+        resolved_checkpoint_db = Path(resolved_db).with_name("checkpoints.db")
     resolved_mock = _resolve_mock_mode(mock_mode)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         store = HybridFrameIndex(resolved_db, embedder=embedder)
+        checkpointer, checkpoint_conn = open_sqlite_checkpointer(resolved_checkpoint_db)
         app.state.index_store = store
+        app.state.checkpointer = checkpointer
         app.state.mock_mode = resolved_mock
         seed_demo_missions(store)
         try:
             yield
         finally:
+            checkpoint_conn.close()
             store.close()
 
     app = FastAPI(
@@ -363,11 +377,13 @@ def create_app(
                 bypass_gatekeeper=bypass_gatekeeper,
                 mock_mode=_is_mock(request),
                 index_store=store,
+                checkpointer=request.app.state.checkpointer,
                 max_keyframes=None if bypass_gatekeeper else 16,
                 vision_max_retries=4,
             )
             return {
                 "mission_id": result["mission_id"],
+                "thread_id": result["thread_id"],
                 "name": result["name"],
                 "summary": result["summary"],
                 "metrics": result["metrics"],
@@ -384,6 +400,29 @@ def create_app(
             raise
         finally:
             tmp_path.unlink(missing_ok=True)
+
+    @app.post("/api/missions/{thread_id}/resume")
+    def resume_mission(thread_id: str, request: Request) -> dict[str, Any]:
+        store = _get_store(request)
+        try:
+            result = resume_mission_pipeline(
+                thread_id,
+                checkpointer=request.app.state.checkpointer,
+                index_store=store,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        return {
+            "mission_id": result["mission_id"],
+            "thread_id": result["thread_id"],
+            "name": result["name"],
+            "summary": result["summary"],
+            "metrics": result["metrics"],
+            "frame_count": len(result["frames"]),
+            "alert_count": len(result["alerts"]),
+            "resumed": result["resumed"],
+        }
 
     @app.get("/api/tests/summary")
     def tests_summary() -> dict[str, Any]:
