@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -64,3 +64,22 @@ class SecurityAlert(StrictSchema):
     message: str = Field(min_length=1)
     recommended_drone_action: str = Field(min_length=1)
     related_frame_ids: list[str] = Field(default_factory=list)
+
+
+MCPToolName = Literal["search_events", "get_alerts", "get_entity_timeline"]
+
+
+class PlanStep(StrictSchema):
+    """Single ordered MCP tool invocation in a Q&A query execution plan."""
+
+    step_number: int = Field(ge=1)
+    tool_name: MCPToolName
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    rationale: str = Field(min_length=1)
+
+
+class QueryPlan(StrictSchema):
+    """Pydantic-validated execution plan produced by the reasoning planner model."""
+
+    goal: str = Field(min_length=1)
+    steps: list[PlanStep] = Field(min_length=1)

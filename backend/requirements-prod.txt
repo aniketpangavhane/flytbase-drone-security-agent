@@ -1,6 +1,10 @@
 fastapi
 uvicorn
 google-genai
+langgraph
+langgraph-checkpoint-sqlite
+langfuse
+mcp
 opencv-python-headless
 numpy
 faiss-cpu

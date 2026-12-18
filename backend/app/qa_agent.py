@@ -7,21 +7,37 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any, Final, Sequence
+from typing import Any, Final, Sequence, TypedDict
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from langgraph.graph import END, START, StateGraph
 
 from app.index_store import HybridFrameIndex
-from app.memory_engine import EpisodicMemoryEngine, MemorySnapshot
-from app.schemas import DetectedObject, FrameAnalysis, SecurityAlert, TelemetryPacket
+from app.mcp_server import SecurityMCPClient
+from app.memory_engine import MemorySnapshot
+from app.observability import trace_span
+from app.schemas import FrameAnalysis, QueryPlan, SecurityAlert
 
 DEFAULT_QA_MODEL: Final[str] = "gemini-3.5-flash-lite"
+DEFAULT_PLANNER_MODEL: Final[str] = "gemini-2.5-pro"
+DEFAULT_PLANNER_THINKING_BUDGET: Final[int] = 1024
 DEFAULT_ENV_PATH: Final[Path] = Path(__file__).resolve().parents[1] / ".env"
 SEVERITY_PRIORITY: Final[dict[str, int]] = {"CRITICAL": 0, "WARNING": 1, "INFO": 2}
 
 logger = logging.getLogger(__name__)
+
+PLANNER_SYSTEM_INSTRUCTION: Final[str] = (
+    "You are a drone security query planner. Given an operator's question and mission_id, "
+    "produce a concise JSON execution plan with fields: "
+    '{"goal": "<string>", "steps": [{"step_number": 1, "tool_name": "<tool>", "arguments": {...}, "rationale": "<string>"}]}. '
+    "Allowed tool_name values ONLY: "
+    "1) search_events(query: str, mission_id: str, k: int) - semantic FAISS + overview search; "
+    "2) get_alerts(mission_id: str) - retrieve all security alerts for the mission; "
+    "3) get_entity_timeline(entity_id: str) - retrieve episodic visit timeline for an entity (e.g. 'mission_id::vehicle_001' or 'vehicle_001'). "
+    "Return valid JSON only."
+)
 
 SUMMARY_SYSTEM_INSTRUCTION: Final[str] = (
     "You are a drone security operations analyst. Summarize the mission in ONE sharp, "
@@ -45,129 +61,6 @@ def sort_alerts_by_severity(alerts: Sequence[SecurityAlert]) -> list[SecurityAle
     return sorted(alerts, key=lambda alert: SEVERITY_PRIORITY.get(alert.severity, 99))
 
 
-def _rehydrate_frames(frame_dicts: Sequence[dict[str, Any]]) -> list[FrameAnalysis]:
-    """Convert stored frame dicts into ordered FrameAnalysis objects for memory replay."""
-    analyses: list[FrameAnalysis] = []
-    for item in frame_dicts:
-        analyses.append(
-            FrameAnalysis(
-                frame_id=item["frame_id"],
-                telemetry=TelemetryPacket.model_validate(item["telemetry"]),
-                objects=[DetectedObject.model_validate(obj) for obj in item.get("objects", [])],
-                activity=item["activity"],
-                caption=item["caption"],
-                risk_signals=list(item.get("risk_signals", [])),
-            )
-        )
-    return sorted(analyses, key=lambda f: f.telemetry.timestamp_sec)
-
-
-def _split_entity_visits(
-    timestamps: Sequence[float],
-    clock_times: Sequence[str],
-    zones: Sequence[str],
-    frame_ids: Sequence[str],
-    *,
-    revisit_gap_sec: float = 8.0,
-) -> list[dict[str, Any]]:
-    """Group an entity's sightings into distinct visits separated by revisit_gap_sec."""
-    if not timestamps:
-        return []
-    visits: list[dict[str, Any]] = []
-    start_idx = 0
-    for idx in range(1, len(timestamps)):
-        if timestamps[idx] - timestamps[idx - 1] >= revisit_gap_sec:
-            visits.append(
-                {
-                    "start_time": clock_times[start_idx],
-                    "end_time": clock_times[idx - 1],
-                    "start_frame_id": frame_ids[min(start_idx, len(frame_ids) - 1)],
-                    "end_frame_id": frame_ids[min(idx - 1, len(frame_ids) - 1)],
-                    "zone": zones[min(start_idx, len(zones) - 1)] if zones else "UNKNOWN",
-                    "keyframe_count": idx - start_idx,
-                }
-            )
-            start_idx = idx
-    visits.append(
-        {
-            "start_time": clock_times[start_idx],
-            "end_time": clock_times[-1],
-            "start_frame_id": frame_ids[min(start_idx, len(frame_ids) - 1)],
-            "end_frame_id": frame_ids[-1],
-            "zone": zones[-1] if zones else "UNKNOWN",
-            "keyframe_count": len(timestamps) - start_idx,
-        }
-    )
-    return visits
-
-
-def _build_episodic_visit_context(overview: dict[str, Any]) -> dict[str, Any]:
-    """Replay EpisodicMemoryEngine over stored frames to summarize distinct visits vs keyframes."""
-    frames = overview.get("frames") or []
-    if not frames:
-        return {"entity_visits": [], "summary_lines": []}
-
-    analyses = _rehydrate_frames(frames)
-    memory = EpisodicMemoryEngine()
-    snapshot = memory.snapshot()
-    for frame in analyses:
-        snapshot = memory.ingest(frame)
-
-    frame_zone_by_id = {f.frame_id: f.telemetry.zone for f in analyses}
-    entity_visits: list[dict[str, Any]] = []
-    summary_lines: list[str] = []
-
-    for entity in snapshot.entities.values():
-        sighting_zones = [frame_zone_by_id.get(fid, entity.zones[0]) for fid in entity.frame_ids]
-        visits = _split_entity_visits(
-            entity.timestamps,
-            entity.clock_times,
-            sighting_zones,
-            entity.frame_ids,
-        )
-        # Align reported visit count with EpisodicMemoryEngine's visit_count.
-        visit_count = max(entity.visit_count, len(visits))
-        visit_desc = ", ".join(
-            f"visit {i + 1} at {v['start_time']} in {v['zone']} ({v['start_frame_id']})"
-            for i, v in enumerate(visits)
-        )
-        keyframe_total = len(entity.timestamps)
-        if entity.object_type == "person":
-            line = (
-                f"{entity.canonical_label} (person at {', '.join(entity.zones)}): "
-                f"{visit_count} incident(s) from {entity.clock_times[0]} to {entity.clock_times[-1]} "
-                f"across {keyframe_total} keyframes ({entity.frame_ids[0]} to {entity.frame_ids[-1]})."
-            )
-        else:
-            alias_note = f" [aliases: {', '.join(entity.aliases)}]" if len(entity.aliases) > 1 else ""
-            line = (
-                f"{entity.canonical_label}{alias_note}: {visit_count} distinct visit(s) "
-                f"({visit_desc}) across {keyframe_total} keyframes."
-            )
-        summary_lines.append(line)
-        entity_visits.append(
-            {
-                "entity_id": entity.entity_id,
-                "object_type": entity.object_type,
-                "canonical_label": entity.canonical_label,
-                "aliases": entity.aliases,
-                "distinct_visits": visit_count,
-                "keyframe_count": keyframe_total,
-                "zones": entity.zones,
-                "first_clock_time": entity.clock_times[0],
-                "last_clock_time": entity.clock_times[-1],
-                "frame_ids": entity.frame_ids,
-                "visits": visits,
-                "summary_line": line,
-            }
-        )
-
-    return {
-        "entity_visits": entity_visits,
-        "summary_lines": summary_lines,
-    }
-
-
 def _normalize_single_sentence(text: str) -> str:
     """Collapse whitespace and enforce a single concise sentence."""
     cleaned = re.sub(r"\s+", " ", text.strip())
@@ -181,29 +74,83 @@ def _normalize_single_sentence(text: str) -> str:
     return sentence
 
 
+class QAState(TypedDict, total=False):
+    """Typed LangGraph state for planned Q&A execution over MCP tools."""
+
+    question: str
+    mission_id: str
+    plan: dict[str, Any] | None
+    planner_fallback: bool
+    mcp_tools_used: list[str]
+    search_result: dict[str, Any]
+    alerts_result: dict[str, Any]
+    entity_timelines: list[dict[str, Any]]
+    mission_found: bool
+    answer: str
+    cited_frames: list[dict[str, Any]]
+    retrieved_alerts: list[dict[str, Any]]
+    source: str
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    """Strip optional Markdown code fences from LLM JSON output."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
 class QAAgent:
-    """Mission summarization and grounded follow-up Q&A agent."""
+    """Mission summarization and planned, MCP-grounded follow-up Q&A agent."""
 
     def __init__(
         self,
         *,
         model_name: str = DEFAULT_QA_MODEL,
+        planner_model: str | None = None,
+        planner_thinking_budget: int | None = None,
         mock_mode: bool = False,
         env_path: Path | str | None = None,
         client: Any | None = None,
+        planner_client: Any | None = None,
     ) -> None:
         self.model_name = model_name
         self.mock_mode = mock_mode
+        resolved_env = Path(env_path) if env_path is not None else DEFAULT_ENV_PATH
+        if planner_model is None or planner_thinking_budget is None:
+            load_dotenv(dotenv_path=resolved_env)
 
-        if mock_mode:
+        self.planner_model = (
+            planner_model
+            or os.getenv("PLANNER_MODEL", "").strip()
+            or DEFAULT_PLANNER_MODEL
+        )
+        if planner_thinking_budget is not None:
+            self.planner_thinking_budget = planner_thinking_budget
+        else:
+            raw_budget = os.getenv("PLANNER_THINKING_BUDGET", "").strip()
+            self.planner_thinking_budget = (
+                int(raw_budget) if raw_budget.isdigit() else DEFAULT_PLANNER_THINKING_BUDGET
+            )
+
+        self.last_state: QAState | None = None
+
+        if mock_mode and client is None and planner_client is None:
             self._client = None
+            self._planner_client = None
             return
 
         if client is not None:
             self._client = client
+            self._planner_client = planner_client or client
             return
 
-        resolved_env = Path(env_path) if env_path is not None else DEFAULT_ENV_PATH
+        if planner_client is not None:
+            self._client = None
+            self._planner_client = planner_client
+            return
+
         load_dotenv(dotenv_path=resolved_env)
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
@@ -211,6 +158,45 @@ class QAAgent:
                 f"GEMINI_API_KEY is missing. Set it in {resolved_env} or use mock_mode=True."
             )
         self._client = genai.Client(api_key=api_key)
+        self._planner_client = self._client
+
+    def _generate_plan(self, question: str, mission_id: str) -> QueryPlan:
+        """Invoke the reasoning planner model (with thinking) to build a validated QueryPlan."""
+        planner_client = self._planner_client or self._client
+        if planner_client is None:
+            raise RuntimeError("Planner Gemini client is not initialized.")
+
+        prompt = (
+            f"Operator question: {question}\n"
+            f"Mission ID: {mission_id}\n\n"
+            "Create an ordered QueryPlan selecting the MCP tools needed to answer this question."
+        )
+        with trace_span(
+            "qa_planner",
+            as_type="generation",
+            model=self.planner_model,
+            input={"question": question, "mission_id": mission_id},
+            metadata={"thinking_budget": self.planner_thinking_budget},
+        ) as span:
+            response = planner_client.models.generate_content(
+                model=self.planner_model,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    system_instruction=PLANNER_SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(
+                        thinking_budget=self.planner_thinking_budget,
+                    ),
+                ),
+            )
+            raw_text = getattr(response, "text", None)
+            if not raw_text or not str(raw_text).strip():
+                raise ValueError("Planner returned an empty response.")
+            plan = QueryPlan.model_validate_json(_strip_json_fences(str(raw_text)))
+            ordered_steps = sorted(plan.steps, key=lambda s: s.step_number)
+            validated = QueryPlan(goal=plan.goal, steps=ordered_steps)
+            span.update(output=validated.model_dump())
+            return validated
 
     def _generate_text(self, *, system_instruction: str, prompt: str) -> str:
         if self._client is None:
@@ -325,96 +311,291 @@ class QAAgent:
             f"Routine patrol across {frame_count} keyframes ({span}) recorded no suspicious activity or alerts"
         )
 
-    def answer_followup(
+    def _execute_default_mcp_sequence(
         self,
         question: str,
         mission_id: str,
-        index_store: HybridFrameIndex,
+        client: SecurityMCPClient,
     ) -> dict[str, Any]:
-        """Answer a follow-up question grounded in SQLite counts/alerts + FAISS top-5 frames."""
-        overview = index_store.get_mission_overview(mission_id)
-        if overview is None:
+        """Fallback Phase 3 MCP retrieval sequence when planning is disabled or fails."""
+        tools_used: list[str] = ["search_events"]
+        search_res = client.search_events(query=question, mission_id=mission_id, k=5)
+        if not search_res.get("found"):
             return {
-                "answer": f"Mission '{mission_id}' was not found in the mission index.",
-                "cited_frames": [],
-                "retrieved_alerts": [],
-                "source": "fallback",
+                "mission_found": False,
+                "mcp_tools_used": tools_used,
+                "search_result": search_res,
+                "alerts_result": {"found": False, "alerts": []},
+                "entity_timelines": [],
             }
 
-        retrieved_frames = index_store.query_semantic(mission_id, question, top_k=5)
-        retrieved_alerts = overview["alerts"]
-        episodic_context = _build_episodic_visit_context(overview)
+        tools_used.append("get_alerts")
+        alerts_res = client.get_alerts(mission_id=mission_id)
 
-        if self.mock_mode:
-            answer = self._mock_followup_answer(
-                question,
-                overview,
-                retrieved_frames,
-                retrieved_alerts,
-                episodic_context=episodic_context,
+        timelines: list[dict[str, Any]] = []
+        for eid in search_res.get("entity_ids", []):
+            tools_used.append("get_entity_timeline")
+            tl_res = client.get_entity_timeline(f"{mission_id}::{eid}")
+            timelines.extend(tl_res.get("timelines", []))
+
+        return {
+            "mission_found": True,
+            "mcp_tools_used": tools_used,
+            "search_result": search_res,
+            "alerts_result": alerts_res,
+            "entity_timelines": timelines,
+        }
+
+    def _execute_planned_mcp_steps(
+        self,
+        plan: dict[str, Any],
+        question: str,
+        mission_id: str,
+        client: SecurityMCPClient,
+    ) -> dict[str, Any]:
+        """Execute a validated QueryPlan's MCP tool steps in exact step order."""
+        tools_used: list[str] = []
+        search_res: dict[str, Any] = {}
+        alerts_res: dict[str, Any] = {}
+        timelines: list[dict[str, Any]] = []
+        mission_found = True
+
+        ordered_steps = sorted(plan.get("steps", []), key=lambda s: s.get("step_number", 0))
+        for step in ordered_steps:
+            tool_name = step["tool_name"]
+            args = dict(step.get("arguments") or {})
+
+            if tool_name == "search_events":
+                args.setdefault("query", question)
+                args.setdefault("mission_id", mission_id)
+                args.setdefault("k", 5)
+                res = client.call_tool_sync("search_events", args)
+                tools_used.append("search_events")
+                search_res = res
+                if res.get("found") is False:
+                    mission_found = False
+            elif tool_name == "get_alerts":
+                args.setdefault("mission_id", mission_id)
+                res = client.call_tool_sync("get_alerts", args)
+                tools_used.append("get_alerts")
+                alerts_res = res
+                if res.get("found") is False:
+                    mission_found = False
+            elif tool_name == "get_entity_timeline":
+                raw_eid = str(args.get("entity_id", "")).strip()
+                if raw_eid:
+                    scoped_eid = raw_eid if "::" in raw_eid else f"{mission_id}::{raw_eid}"
+                    res = client.call_tool_sync("get_entity_timeline", {"entity_id": scoped_eid})
+                    tools_used.append("get_entity_timeline")
+                    timelines.extend(res.get("timelines", []))
+
+        return {
+            "mission_found": mission_found,
+            "mcp_tools_used": tools_used,
+            "search_result": search_res,
+            "alerts_result": alerts_res,
+            "entity_timelines": timelines,
+        }
+
+    def _build_qa_graph(self, mcp_client: SecurityMCPClient) -> Any:
+        """Build the 3-node LangGraph Q&A workflow: planner -> execute_tools -> synthesize."""
+
+        def _planner_node(state: QAState) -> dict[str, Any]:
+            if self.mock_mode and self._planner_client is None:
+                return {"plan": None, "planner_fallback": True}
+
+            try:
+                plan = self._generate_plan(state["question"], state["mission_id"])
+                return {
+                    "plan": plan.model_dump(),
+                    "planner_fallback": False,
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Reasoning planner failed for mission '%s' [%s: %s]; falling back to default MCP retrieval.",
+                    state["mission_id"],
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                return {"plan": None, "planner_fallback": True}
+
+        def _execute_tools_node(state: QAState) -> dict[str, Any]:
+            plan = state.get("plan")
+            if plan:
+                return self._execute_planned_mcp_steps(
+                    plan,
+                    state["question"],
+                    state["mission_id"],
+                    mcp_client,
+                )
+            return self._execute_default_mcp_sequence(
+                state["question"],
+                state["mission_id"],
+                mcp_client,
             )
+
+        def _synthesize_node(state: QAState) -> dict[str, Any]:
+            question = state["question"]
+            mission_id = state["mission_id"]
+
+            if not state.get("mission_found", True):
+                return {
+                    "answer": f"Mission '{mission_id}' was not found in the mission index.",
+                    "cited_frames": [],
+                    "retrieved_alerts": [],
+                    "source": "fallback",
+                }
+
+            search_res = state.get("search_result") or {}
+            alerts_res = state.get("alerts_result") or {}
+            timelines = state.get("entity_timelines") or []
+
+            retrieved_frames = list(search_res.get("events", []))
+            retrieved_alerts = list(alerts_res.get("alerts", []))
+            summary_lines = [
+                tl["summary_line"]
+                for tl in timelines
+                if isinstance(tl, dict) and tl.get("summary_line")
+            ]
+            episodic_context = {
+                "entity_visits": timelines,
+                "summary_lines": summary_lines,
+            }
+            overview = {
+                "mission_id": mission_id,
+                "summary": search_res.get("summary", ""),
+                "frame_count": search_res.get("frame_count", len(retrieved_frames)),
+                "zone_counts": search_res.get("zone_counts", {}),
+                "entity_counts": search_res.get("entity_counts", {}),
+                "alerts": retrieved_alerts,
+                "frames": retrieved_frames,
+            }
+
+            if self.mock_mode or self._client is None:
+                answer = self._mock_followup_answer(
+                    question,
+                    overview,
+                    retrieved_frames,
+                    retrieved_alerts,
+                    episodic_context=episodic_context,
+                )
+                return {
+                    "answer": answer,
+                    "cited_frames": retrieved_frames,
+                    "retrieved_alerts": retrieved_alerts,
+                    "source": "fallback",
+                }
+
+            frames_context = [
+                {
+                    "frame_id": f["frame_id"],
+                    "clock_time": f["clock_time"],
+                    "timestamp_sec": f["timestamp_sec"],
+                    "zone": f["zone"],
+                    "activity": f["activity"],
+                    "caption": f["caption"],
+                    "objects": f["objects"],
+                    "risk_signals": f["risk_signals"],
+                    "score": f.get("score"),
+                }
+                for f in retrieved_frames
+            ]
+            prompt = (
+                f"Operator question: {question}\n\n"
+                f"Mission summary: {overview['summary']}\n"
+                f"Indexed frame count: {overview['frame_count']}\n"
+                f"Episodic Memory visit summary (distinct visits vs. total keyframes):\n"
+                + ("\n".join(f"- {line}" for line in episodic_context["summary_lines"]) or "- None recorded")
+                + "\n"
+                f"Zone coverage: {json.dumps(overview['zone_counts'])}\n"
+                f"Alerts: {json.dumps(retrieved_alerts)}\n"
+                f"Top retrieved keyframes (FAISS): {json.dumps(frames_context)}\n\n"
+                "Answer the operator's question directly in 2-4 crisp, conversational operator sentences. "
+                "Cite exact clock times and frame_ids inline, distinguish distinct visits from total keyframes, "
+                "and never output raw dicts/JSON or unrelated alerts."
+            )
+            try:
+                answer = self._generate_text(
+                    system_instruction=QA_SYSTEM_INSTRUCTION,
+                    prompt=prompt,
+                )
+                source = "gemini"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Gemini follow-up Q&A failed for mission '%s' [%s: %s]; falling back to intent-aware answer.",
+                    mission_id,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                answer = self._mock_followup_answer(
+                    question,
+                    overview,
+                    retrieved_frames,
+                    retrieved_alerts,
+                    episodic_context=episodic_context,
+                )
+                source = "fallback"
             return {
                 "answer": answer,
                 "cited_frames": retrieved_frames,
                 "retrieved_alerts": retrieved_alerts,
-                "source": "fallback",
+                "source": source,
             }
 
-        frames_context = [
-            {
-                "frame_id": f["frame_id"],
-                "clock_time": f["clock_time"],
-                "timestamp_sec": f["timestamp_sec"],
-                "zone": f["zone"],
-                "activity": f["activity"],
-                "caption": f["caption"],
-                "objects": f["objects"],
-                "risk_signals": f["risk_signals"],
-                "score": f.get("score"),
-            }
-            for f in retrieved_frames
-        ]
-        prompt = (
-            f"Operator question: {question}\n\n"
-            f"Mission summary: {overview['summary']}\n"
-            f"Indexed frame count: {overview['frame_count']}\n"
-            f"Episodic Memory visit summary (distinct visits vs. total keyframes):\n"
-            + ("\n".join(f"- {line}" for line in episodic_context["summary_lines"]) or "- None recorded")
-            + "\n"
-            f"Zone coverage: {json.dumps(overview['zone_counts'])}\n"
-            f"Alerts: {json.dumps(retrieved_alerts)}\n"
-            f"Top retrieved keyframes (FAISS): {json.dumps(frames_context)}\n\n"
-            "Answer the operator's question directly in 2-4 crisp, conversational operator sentences. "
-            "Cite exact clock times and frame_ids inline, distinguish distinct visits from total keyframes, "
-            "and never output raw dicts/JSON or unrelated alerts."
+        builder = StateGraph(QAState)
+        builder.add_node("planner", _planner_node)
+        builder.add_node("execute_tools", _execute_tools_node)
+        builder.add_node("synthesize", _synthesize_node)
+        builder.add_edge(START, "planner")
+        builder.add_edge("planner", "execute_tools")
+        builder.add_edge("execute_tools", "synthesize")
+        builder.add_edge("synthesize", END)
+        return builder.compile()
+
+    def answer_followup(
+        self,
+        question: str,
+        mission_id: str,
+        index_store: HybridFrameIndex | None = None,
+        *,
+        mcp_client: SecurityMCPClient | None = None,
+    ) -> dict[str, Any]:
+        """Answer a follow-up question via planner -> ordered MCP tool calls -> grounded synthesis."""
+        client = mcp_client or (
+            SecurityMCPClient(index_store=index_store) if index_store is not None else None
         )
-        try:
-            answer = self._generate_text(
-                system_instruction=QA_SYSTEM_INSTRUCTION,
-                prompt=prompt,
+        if client is None:
+            raise ValueError("Provide either index_store or mcp_client to answer_followup.")
+
+        qa_graph = self._build_qa_graph(client)
+        with trace_span(
+            "qa_graph_run",
+            as_type="chain",
+            input={"question": question, "mission_id": mission_id},
+            metadata={"planner_model": self.planner_model},
+            flush_on_exit=True,
+        ) as span:
+            final_state: QAState = qa_graph.invoke(
+                {"question": question, "mission_id": mission_id}
             )
-            source = "gemini"
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Gemini follow-up Q&A failed for mission '%s' [%s: %s]; falling back to intent-aware answer.",
-                mission_id,
-                type(exc).__name__,
-                exc,
-                exc_info=True,
+            span.update(
+                output={
+                    "source": final_state.get("source", "fallback"),
+                    "planner_fallback": bool(final_state.get("planner_fallback", False)),
+                    "mcp_tools_used": final_state.get("mcp_tools_used", []),
+                }
             )
-            answer = self._mock_followup_answer(
-                question,
-                overview,
-                retrieved_frames,
-                retrieved_alerts,
-                episodic_context=episodic_context,
-            )
-            source = "fallback"
+        self.last_state = final_state
         return {
-            "answer": answer,
-            "cited_frames": retrieved_frames,
-            "retrieved_alerts": retrieved_alerts,
-            "source": source,
+            "answer": final_state["answer"],
+            "cited_frames": final_state.get("cited_frames", []),
+            "retrieved_alerts": final_state.get("retrieved_alerts", []),
+            "source": final_state.get("source", "fallback"),
+            "mcp_tools_used": final_state.get("mcp_tools_used", []),
+            "plan": final_state.get("plan"),
+            "planner_fallback": bool(final_state.get("planner_fallback", False)),
         }
 
     def _mock_followup_answer(
@@ -432,7 +613,7 @@ class QAAgent:
                 f"for your question."
             )
 
-        context = episodic_context or _build_episodic_visit_context(overview)
+        context = episodic_context or {"entity_visits": [], "summary_lines": []}
         entity_visits = context.get("entity_visits", [])
         q_lower = question.lower()
         sorted_alert_dicts = sorted(
